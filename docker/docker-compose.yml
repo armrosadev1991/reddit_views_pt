@@ -1,0 +1,165 @@
+name: energy-monitor
+
+networks:
+  energy_net:
+    driver: bridge
+
+volumes:
+  kafka_data:
+
+services:
+
+  # ── Kafka (KRaft — no Zookeeper) ──────────────────────────────────────────
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    networks: [energy_net]
+    env_file: kafka/kafka.env
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Kafka topic initialisation (runs once) ─────────────────────────────────
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: kafka-init
+    networks: [energy_net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c",
+      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic energy.prices.PT --partitions 1 --replication-factor 1 && /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic energy.prices.ES --partitions 1 --replication-factor 1 && echo 'Topics created.'"]
+    restart: "no"
+
+  # ── Kafka UI ──────────────────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    networks: [energy_net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: energy-monitor
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    restart: unless-stopped
+
+  # ── Price Simulator ───────────────────────────────────────────────────────
+  simulator:
+    build:
+      context: ..
+      dockerfile: docker/spark/Dockerfile
+    container_name: simulator
+    networks: [energy_net]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command: python3 /app/src/simulator/main.py
+    environment:
+      PYTHONPATH: /app
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SIMULATION_INTERVAL_SECONDS: "10"
+      SPIKE_PROBABILITY: "0.05"
+    restart: on-failure
+
+  # ── Bronze Streaming Job (local[2] mode) ──────────────────────────────────
+  bronze-job:
+    build:
+      context: ..
+      dockerfile: docker/spark/Dockerfile
+    container_name: bronze-job
+    networks: [energy_net]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    command: >
+      /opt/spark/bin/spark-submit
+      --master local[2]
+      --packages io.delta:delta-spark_2.12:3.2.0,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      --conf spark.driver.memory=1g
+      --conf spark.executor.memory=1g
+      /app/src/spark/bronze_job.py
+    volumes:
+      - ../data:/data
+      - ../checkpoints:/checkpoints
+    ports:
+      - "4040:4040"   # Spark UI for bronze job
+    environment:
+      PYTHONPATH: /app
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      BRONZE_TRIGGER_INTERVAL: "5 seconds"
+      DATA_ROOT: /data
+      CHECKPOINT_ROOT: /checkpoints
+    restart: on-failure
+
+  # ── Silver Streaming Job (local[2] mode) ──────────────────────────────────
+  silver-job:
+    build:
+      context: ..
+      dockerfile: docker/spark/Dockerfile
+    container_name: silver-job
+    networks: [energy_net]
+    depends_on:
+      bronze-job:
+        condition: service_started
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "while [ ! -d /data/bronze/prices/_delta_log ]; do echo 'Waiting for Bronze Delta...'; sleep 5; done &&
+      /opt/spark/bin/spark-submit
+      --master local[2]
+      --packages io.delta:delta-spark_2.12:3.2.0
+      --conf spark.driver.memory=1g
+      --conf spark.ui.port=4041
+      /app/src/spark/silver_job.py"
+    volumes:
+      - ../data:/data
+      - ../checkpoints:/checkpoints
+    ports:
+      - "4041:4041"   # Spark UI for silver job
+    environment:
+      PYTHONPATH: /app
+      SILVER_TRIGGER_INTERVAL: "10 seconds"
+      DATA_ROOT: /data
+      CHECKPOINT_ROOT: /checkpoints
+    restart: on-failure
+
+  # ── Gold Streaming Job (local[2] mode) ────────────────────────────────────
+  gold-job:
+    build:
+      context: ..
+      dockerfile: docker/spark/Dockerfile
+    container_name: gold-job
+    networks: [energy_net]
+    depends_on:
+      silver-job:
+        condition: service_started
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "while [ ! -d /data/silver/prices/_delta_log ]; do echo 'Waiting for Silver Delta...'; sleep 5; done &&
+      /opt/spark/bin/spark-submit
+      --master local[2]
+      --packages io.delta:delta-spark_2.12:3.2.0
+      --conf spark.driver.memory=1g
+      --conf spark.ui.port=4042
+      /app/src/spark/gold_job.py"
+    volumes:
+      - ../data:/data
+      - ../checkpoints:/checkpoints
+    ports:
+      - "4042:4042"   # Spark UI for gold job
+    environment:
+      PYTHONPATH: /app
+      GOLD_TRIGGER_INTERVAL: "30 seconds"
+      PRICE_SPIKE_ZSCORE_THRESHOLD: "2.0"
+      SPREAD_ALERT_THRESHOLD_EUR: "15.0"
+      DATA_ROOT: /data
+      CHECKPOINT_ROOT: /checkpoints
+    restart: on-failure
