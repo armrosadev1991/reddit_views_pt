@@ -5,7 +5,7 @@ build-backend = "setuptools.backends.legacy:build"
 [project]
 name = "real-time-energy-monitoring"
 version = "0.1.0"
-description = "Real-Time Energy Market Monitoring System using ENTSO-E, Kafka, Spark and Unity Catalog OSS"
+description = "Real-Time Energy Market Monitoring System using ENTSO-E, Kafka, Spark and Delta Lake"
 requires-python = ">=3.11"
 dependencies = [
     "kafka-python==2.0.2",

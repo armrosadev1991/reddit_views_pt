@@ -1,15 +1,16 @@
 """
-Lists all Delta tables across Bronze / Silver / Gold layers.
+Inspects Delta tables across Bronze / Silver / Gold layers.
 
-Since Unity Catalog was removed, this script uses DeltaTable.forPath()
-to inspect each table and prints basic metadata — useful for verifying
-the pipeline is writing data correctly.
+Useful for verifying the pipeline is writing data correctly without
+needing to spin up a full Spark streaming job.
 """
+
+from __future__ import annotations
 
 import os
 
-from delta.tables import DeltaTable
 import structlog
+from delta.tables import DeltaTable
 
 from src.spark.session import create_spark_session
 
@@ -31,8 +32,7 @@ def describe_tables(spark=None) -> None:
     for rel_path, description in TABLES.items():
         full_path = f"{data_root}/{rel_path}"
         if DeltaTable.isDeltaTable(spark, full_path):
-            dt = DeltaTable.forPath(spark, full_path)
-            count = dt.toDF().count()
+            count = DeltaTable.forPath(spark, full_path).toDF().count()
             log.info("table_found", path=full_path, description=description, row_count=count)
         else:
             log.warning("table_not_found", path=full_path)
