@@ -68,6 +68,10 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SIMULATION_INTERVAL_SECONDS: "10"
       SPIKE_PROBABILITY: "0.05"
+      # Set PRODUCER_MODE=entsoe and supply token to use real ENTSO-E data.
+      # Keep "simulator" for local development (no token required).
+      PRODUCER_MODE: "entsoe"
+      ENTSOE_SECURITY_TOKEN: "${ENTSOE_SECURITY_TOKEN}"
     restart: on-failure
 
   # ── Bronze Streaming Job (local[2] mode) ──────────────────────────────────
@@ -130,6 +134,24 @@ services:
       DATA_ROOT: /data
       CHECKPOINT_ROOT: /checkpoints
     restart: on-failure
+
+  # ── Streamlit Dashboard ───────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ..
+      dockerfile: docker/dashboard/Dockerfile
+    container_name: dashboard
+    networks: [energy_net]
+    depends_on:
+      gold-job:
+        condition: service_started
+    volumes:
+      - ../data:/data
+    ports:
+      - "8501:8501"
+    environment:
+      DATA_ROOT: /data
+    restart: unless-stopped
 
   # ── Gold Streaming Job (local[2] mode) ────────────────────────────────────
   gold-job:

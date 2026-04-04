@@ -34,7 +34,7 @@ class PriceEvent(BaseModel):
     period_end: datetime = Field(description="End of the hour this price applies to (UTC)")
     bidding_zone_eic: str = Field(description="ENTSO-E EIC code of the bidding zone")
     zone_code: Literal["PT", "ES"] = Field(description="Short zone identifier")
-    price_amount: float = Field(ge=0.0, description="Day-ahead price in EUR/MWh")
+    price_amount: float = Field(description="Day-ahead price in EUR/MWh (can be negative)")
     currency: Literal["EUR"] = Field(default="EUR")
     price_measure_unit: Literal["MWh"] = Field(default="MWh")
     resolution: Literal["PT60M"] = Field(default="PT60M", description="ISO 8601 duration — hourly")

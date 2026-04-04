@@ -2,8 +2,10 @@
 Kafka producer abstraction for price events.
 
 SimulatorProducer — generates synthetic ENTSO-E-like day-ahead prices.
-When the real ENTSO-E API token is available, implement ENTSOEApiProducer
-following the same BaseProducer interface and swap it in main.py.
+ENTSOEApiProducer — fetches real day-ahead prices from the ENTSO-E
+    Transparency Platform REST API (document type A44).
+
+Select which producer to use via the PRODUCER_MODE env var in main.py.
 """
 
 from __future__ import annotations
@@ -11,9 +13,11 @@ from __future__ import annotations
 import hashlib
 import random
 import uuid
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
+import requests
 import structlog
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
@@ -99,6 +103,145 @@ class SimulatorProducer(BaseProducer):
                 self._publish(zone, event)
 
         log.info("batch_published", events=len(events))
+        return events
+
+    def _publish(self, zone: str, event: PriceEvent) -> None:
+        topic = TOPIC_MAP[zone]
+        try:
+            self._kafka.send(topic, value=event.to_kafka_payload())
+        except KafkaError as exc:
+            log.error("kafka_publish_failed", topic=topic, error=str(exc))
+            raise
+
+    def flush(self) -> None:
+        self._kafka.flush()
+
+    def close(self) -> None:
+        self._kafka.close()
+
+
+class ENTSOEApiProducer(BaseProducer):
+    """
+    Fetches real day-ahead prices from the ENTSO-E Transparency Platform
+    REST API (document type A44) and publishes them to Kafka.
+
+    The API is queried once per auction day (D+1). Subsequent calls within
+    the same day are no-ops — the same prices are not re-published.
+
+    Environment variable consumed by main.py:
+      ENTSOE_SECURITY_TOKEN — your personal API security token
+    """
+
+    _BASE_URL = "https://web-api.tp.entsoe.eu/api"
+    _NS = "urn:iec62325.351:tc57wg16:451-3:publicationdocument:7:3"
+
+    def __init__(self, bootstrap_servers: str, security_token: str) -> None:
+        self._kafka = KafkaProducer(
+            bootstrap_servers=bootstrap_servers,
+            value_serializer=lambda v: v.encode("utf-8"),
+            retries=5,
+            acks="all",
+        )
+        self._token = security_token
+        self._session = requests.Session()
+        self._last_auction_date: date | None = None
+
+    # ── API helpers ──────────────────────────────────────────────────────────
+
+    def _fetch_xml(self, zone: str, period_start: datetime, period_end: datetime) -> str:
+        params = {
+            "securityToken": self._token,
+            "documentType": "A44",
+            "in_Domain": ZONE_EIC_MAP[zone],
+            "out_Domain": ZONE_EIC_MAP[zone],
+            "periodStart": period_start.strftime("%Y%m%d%H%M"),
+            "periodEnd": period_end.strftime("%Y%m%d%H%M"),
+        }
+        resp = self._session.get(self._BASE_URL, params=params, timeout=30)
+        resp.raise_for_status()
+        return resp.text
+
+    def _parse_xml(self, xml_text: str, zone: str) -> list[PriceEvent]:
+        """Parse ENTSO-E Publication_MarketDocument XML into PriceEvent list."""
+        root = ET.fromstring(xml_text)
+        ns = {"ns": self._NS}
+
+        doc_id_el = root.find("ns:mRID", ns)
+        doc_id = doc_id_el.text if doc_id_el is not None else "UNKNOWN"
+
+        created_el = root.find("ns:createdDateTime", ns)
+        created_dt = (
+            datetime.fromisoformat(created_el.text.replace("Z", "+00:00"))
+            if created_el is not None
+            else datetime.now(tz=timezone.utc)
+        )
+
+        events: list[PriceEvent] = []
+        for ts in root.findall("ns:TimeSeries", ns):
+            for period in ts.findall("ns:Period", ns):
+                interval = period.find("ns:timeInterval", ns)
+                if interval is None:
+                    continue
+                start_el = interval.find("ns:start", ns)
+                if start_el is None or start_el.text is None:
+                    continue
+                interval_start = datetime.fromisoformat(start_el.text.replace("Z", "+00:00"))
+
+                for point in period.findall("ns:Point", ns):
+                    pos_el = point.find("ns:position", ns)
+                    price_el = point.find("ns:price.amount", ns)
+                    if pos_el is None or price_el is None:
+                        continue
+
+                    position = int(pos_el.text)
+                    price_amount = float(price_el.text)
+                    period_start = interval_start + timedelta(hours=position - 1)
+                    period_end = period_start + timedelta(hours=1)
+
+                    events.append(
+                        PriceEvent(
+                            document_id=doc_id,
+                            created_datetime=created_dt,
+                            period_start=period_start,
+                            period_end=period_end,
+                            bidding_zone_eic=ZONE_EIC_MAP[zone],
+                            zone_code=zone,
+                            price_amount=price_amount,
+                        )
+                    )
+        return events
+
+    # ── BaseProducer interface ───────────────────────────────────────────────
+
+    def produce(self) -> list[PriceEvent]:
+        now = datetime.now(tz=timezone.utc)
+        auction_date = (now + timedelta(days=1)).date()
+
+        if self._last_auction_date == auction_date:
+            log.info("entsoe_auction_already_fetched", date=str(auction_date))
+            return []
+
+        period_start = datetime(
+            auction_date.year, auction_date.month, auction_date.day,
+            0, 0, tzinfo=timezone.utc,
+        )
+        period_end = period_start + timedelta(hours=23)
+
+        events: list[PriceEvent] = []
+        for zone in ("PT", "ES"):
+            try:
+                xml_text = self._fetch_xml(zone, period_start, period_end)
+                zone_events = self._parse_xml(xml_text, zone)
+                for event in zone_events:
+                    self._publish(zone, event)
+                events.extend(zone_events)
+                log.info("entsoe_zone_fetched", zone=zone, events=len(zone_events))
+            except Exception as exc:
+                log.error("entsoe_fetch_failed", zone=zone, error=str(exc))
+
+        if events:
+            self._last_auction_date = auction_date
+        log.info("entsoe_batch_published", events=len(events), auction_date=str(auction_date))
         return events
 
     def _publish(self, zone: str, event: PriceEvent) -> None:

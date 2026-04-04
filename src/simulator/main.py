@@ -1,13 +1,15 @@
 """
-Price Simulator entrypoint.
+Price producer entrypoint.
 
-Reads configuration from environment variables and runs the simulation loop,
-publishing synthetic ENTSO-E day-ahead price events to Kafka indefinitely.
+Reads configuration from environment variables and runs the producer loop,
+publishing ENTSO-E day-ahead price events to Kafka indefinitely.
 
 Environment variables:
-  KAFKA_BOOTSTRAP_SERVERS  — default: kafka:9092
-  SIMULATION_INTERVAL_SECONDS — default: 10
-  SPIKE_PROBABILITY        — default: 0.05
+  KAFKA_BOOTSTRAP_SERVERS       — default: kafka:9092
+  SIMULATION_INTERVAL_SECONDS   — default: 10
+  SPIKE_PROBABILITY             — default: 0.05  (SimulatorProducer only)
+  PRODUCER_MODE                 — "simulator" (default) | "entsoe"
+  ENTSOE_SECURITY_TOKEN         — required when PRODUCER_MODE=entsoe
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import time
 
 import structlog
 
-from src.simulator.producer import SimulatorProducer
+from src.simulator.producer import ENTSOEApiProducer, SimulatorProducer
 
 log = structlog.get_logger()
 
@@ -38,18 +40,28 @@ def main() -> None:
     bootstrap_servers = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
     interval = int(os.environ.get("SIMULATION_INTERVAL_SECONDS", "10"))
     spike_prob = float(os.environ.get("SPIKE_PROBABILITY", "0.05"))
+    producer_mode = os.environ.get("PRODUCER_MODE", "simulator").lower()
+    security_token = os.environ.get("ENTSOE_SECURITY_TOKEN", "")
 
     log.info(
-        "simulator_starting",
+        "producer_starting",
         bootstrap_servers=bootstrap_servers,
         interval_seconds=interval,
-        spike_probability=spike_prob,
+        producer_mode=producer_mode,
     )
 
-    producer = SimulatorProducer(
-        bootstrap_servers=bootstrap_servers,
-        spike_probability=spike_prob,
-    )
+    if producer_mode == "entsoe":
+        if not security_token:
+            raise RuntimeError("ENTSOE_SECURITY_TOKEN must be set when PRODUCER_MODE=entsoe")
+        producer = ENTSOEApiProducer(
+            bootstrap_servers=bootstrap_servers,
+            security_token=security_token,
+        )
+    else:
+        producer = SimulatorProducer(
+            bootstrap_servers=bootstrap_servers,
+            spike_probability=spike_prob,
+        )
 
     try:
         while _running:
