@@ -1,0 +1,106 @@
+# Production overrides for public deployment.
+#
+# Use:
+#   docker compose -f docker/docker-compose.yml \
+#                  -f docker/docker-compose.prod.yml \
+#                  --env-file .env up -d
+#
+# Or via the Makefile:  make deploy-up
+#
+# Differences vs. the base compose:
+#   • Adds Caddy (the only public-facing container)
+#   • Removes host-port exposure for api/web/kafka/kafka-ui (only Caddy reaches them)
+#   • Binds Spark UIs to 127.0.0.1 only — reachable from the VM via SSH tunnel
+#   • Adds memory limits + JSON log rotation across the stack
+#   • Forces restart policies suitable for unattended operation
+#   • Streamlit is NOT activated (it lives behind the `local` profile in the base file)
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+
+  # ── Caddy reverse proxy (only public-facing service) ─────────────────────
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    networks: [energy_net]
+    depends_on:
+      - web
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      PUBLIC_HOSTNAME: "${PUBLIC_HOSTNAME}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME}"
+      ADMIN_PASSWORD_HASH: "${ADMIN_PASSWORD_HASH}"
+      ACME_EMAIL: "${ACME_EMAIL:-admin@example.com}"
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Kafka — no host port; internal only ──────────────────────────────────
+  kafka:
+    ports: !override []
+    mem_limit: 1500m
+    logging: *default-logging
+
+  kafka-init:
+    logging: *default-logging
+
+  # ── Kafka UI — internal only, served via Caddy at /kafka-ui ──────────────
+  kafka-ui:
+    ports: !override []
+    environment:
+      KAFKA_CLUSTERS_0_NAME: energy-monitor
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      SERVER_SERVLET_CONTEXT_PATH: /kafka-ui
+    mem_limit: 384m
+    logging: *default-logging
+
+  simulator:
+    mem_limit: 256m
+    logging: *default-logging
+
+  # ── Spark UIs bound to 127.0.0.1 only — SSH-tunnel-only ──────────────────
+  bronze-job:
+    ports: !override
+      - "127.0.0.1:4040:4040"
+    mem_limit: 1500m
+    logging: *default-logging
+
+  silver-job:
+    ports: !override
+      - "127.0.0.1:4041:4041"
+    mem_limit: 1500m
+    logging: *default-logging
+
+  gold-job:
+    ports: !override
+      - "127.0.0.1:4042:4042"
+    mem_limit: 1500m
+    logging: *default-logging
+
+  # ── FastAPI — internal only, served via Caddy at /api + /ws ──────────────
+  api:
+    ports: !override []
+    mem_limit: 512m
+    logging: *default-logging
+
+  # ── React (nginx) — internal only, served via Caddy at / ─────────────────
+  web:
+    ports: !override []
+    mem_limit: 96m
+    logging: *default-logging
+
+volumes:
+  caddy_data:
+  caddy_config:

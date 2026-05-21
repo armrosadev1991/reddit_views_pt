@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html, body, #root { height: 100%; }
+body {
+  font-family: theme('fontFamily.sans');
+  color: theme('colors.ink');
+  background: radial-gradient(ellipse at top, #131c2e 0%, #0b0f17 60%);
+  background-attachment: fixed;
+}
+
+/* Recharts tweaks for dark theme */
+.recharts-cartesian-grid line { stroke: rgba(255,255,255,0.06); }
+.recharts-text { fill: theme('colors.muted'); font-size: 11px; }
+.recharts-tooltip-wrapper { outline: none; }
+.recharts-default-tooltip {
+  background: theme('colors.panel') !important;
+  border: 1px solid theme('colors.edge') !important;
+  border-radius: 8px !important;
+  color: theme('colors.ink') !important;
+  font-size: 12px !important;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: theme('colors.edge'); border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background: #3a4a6b; }

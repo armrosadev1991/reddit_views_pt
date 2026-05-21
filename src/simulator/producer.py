@@ -22,18 +22,23 @@ import structlog
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
-from src.simulator.models import PriceEvent, ZONE_EIC_MAP
+from src.simulator.models import PriceEvent
+from src.zones import KAFKA_TOPIC_FOR_ZONE, ZONE_CODES, ZONE_EIC_MAP
 
 log = structlog.get_logger()
 
-TOPIC_MAP = {
-    "PT": "energy.prices.PT",
-    "ES": "energy.prices.ES",
-}
 
-PRICE_DISTRIBUTIONS = {
-    "PT": {"mean": 65.0, "std": 20.0},
-    "ES": {"mean": 60.0, "std": 18.0},
+# Per-zone synthetic price distribution (mean, std) — used by SimulatorProducer.
+# Numbers are illustrative; the simulator is only meant to exercise the
+# pipeline when ENTSO-E isn't available.
+PRICE_DISTRIBUTIONS: dict[str, dict[str, float]] = {
+    "PT":    {"mean": 65.0, "std": 20.0},
+    "ES":    {"mean": 60.0, "std": 18.0},
+    "FR":    {"mean": 70.0, "std": 22.0},
+    "DE_LU": {"mean": 80.0, "std": 28.0},
+    "IT_N":  {"mean": 90.0, "std": 26.0},
+    "NL":    {"mean": 75.0, "std": 24.0},
+    "BE":    {"mean": 78.0, "std": 24.0},
 }
 
 
@@ -45,10 +50,10 @@ class BaseProducer(ABC):
 
 class SimulatorProducer(BaseProducer):
     """
-    Generates synthetic day-ahead price auctions for PT and ES.
+    Generates synthetic day-ahead price auctions for every configured zone.
 
     Each call to produce() simulates one full 24-hour auction result
-    (24 hourly slots × 2 zones = 48 events) and publishes them to Kafka.
+    (24 hourly slots × N zones) and publishes them to Kafka.
 
     spike_probability: chance that any given slot has a 3–5× price spike
     injected, allowing the Gold anomaly detection to be exercised.
@@ -68,7 +73,7 @@ class SimulatorProducer(BaseProducer):
         self._spike_probability = spike_probability
 
     def _generate_price(self, zone: str, is_spike: bool) -> float:
-        dist = PRICE_DISTRIBUTIONS[zone]
+        dist = PRICE_DISTRIBUTIONS.get(zone, {"mean": 70.0, "std": 22.0})
         price = random.gauss(dist["mean"], dist["std"])
         if is_spike:
             price *= random.uniform(3.0, 5.0)
@@ -83,7 +88,7 @@ class SimulatorProducer(BaseProducer):
         auction_date = now + timedelta(days=1)
         events: list[PriceEvent] = []
 
-        for zone in ("PT", "ES"):
+        for zone in ZONE_CODES:
             doc_id = self._make_document_id(zone, auction_date)
             for hour in range(24):
                 period_start = auction_date.replace(
@@ -102,11 +107,11 @@ class SimulatorProducer(BaseProducer):
                 events.append(event)
                 self._publish(zone, event)
 
-        log.info("batch_published", events=len(events))
+        log.info("batch_published", events=len(events), zones=len(ZONE_CODES))
         return events
 
     def _publish(self, zone: str, event: PriceEvent) -> None:
-        topic = TOPIC_MAP[zone]
+        topic = KAFKA_TOPIC_FOR_ZONE[zone]
         try:
             self._kafka.send(topic, value=event.to_kafka_payload())
         except KafkaError as exc:
@@ -221,31 +226,39 @@ class ENTSOEApiProducer(BaseProducer):
             log.info("entsoe_auction_already_fetched", date=str(auction_date))
             return []
 
-        period_start = datetime(
-            auction_date.year, auction_date.month, auction_date.day,
-            0, 0, tzinfo=timezone.utc,
-        )
-        period_end = period_start + timedelta(hours=23)
+        # Fetch a 3-day window centred on today (D-1, D, D+1). This means we
+        # backfill recent prices on first launch instead of only seeing
+        # tomorrow's auction (which often hasn't been published yet by 11:00 UTC).
+        today_00 = datetime(now.year, now.month, now.day, 0, 0, tzinfo=timezone.utc)
+        period_start = today_00 - timedelta(days=1)
+        period_end = today_00 + timedelta(days=2) - timedelta(minutes=1)
 
         events: list[PriceEvent] = []
-        for zone in ("PT", "ES"):
+        fetched_zones: list[str] = []
+        for zone in ZONE_CODES:
             try:
                 xml_text = self._fetch_xml(zone, period_start, period_end)
                 zone_events = self._parse_xml(xml_text, zone)
                 for event in zone_events:
                     self._publish(zone, event)
                 events.extend(zone_events)
+                fetched_zones.append(zone)
                 log.info("entsoe_zone_fetched", zone=zone, events=len(zone_events))
             except Exception as exc:
                 log.error("entsoe_fetch_failed", zone=zone, error=str(exc))
 
-        if events:
+        if fetched_zones:
             self._last_auction_date = auction_date
-        log.info("entsoe_batch_published", events=len(events), auction_date=str(auction_date))
+        log.info(
+            "entsoe_batch_published",
+            events=len(events),
+            zones=len(fetched_zones),
+            auction_date=str(auction_date),
+        )
         return events
 
     def _publish(self, zone: str, event: PriceEvent) -> None:
-        topic = TOPIC_MAP[zone]
+        topic = KAFKA_TOPIC_FOR_ZONE[zone]
         try:
             self._kafka.send(topic, value=event.to_kafka_payload())
         except KafkaError as exc:

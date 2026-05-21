@@ -33,8 +33,17 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    entrypoint: ["/bin/bash", "-c",
-      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic energy.prices.PT --partitions 1 --replication-factor 1 && /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic energy.prices.ES --partitions 1 --replication-factor 1 && echo 'Topics created.'"]
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        for z in PT ES FR DE_LU IT_N NL BE; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+            --create --if-not-exists \
+            --topic "energy.prices.$$z" --partitions 1 --replication-factor 1
+        done
+        echo 'Topics created.'
     restart: "no"
 
   # ── Kafka UI ──────────────────────────────────────────────────────────────
@@ -135,8 +144,45 @@ services:
       CHECKPOINT_ROOT: /checkpoints
     restart: on-failure
 
-  # ── Streamlit Dashboard ───────────────────────────────────────────────────
+  # ── FastAPI backend for the React dashboard ──────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: docker/api/Dockerfile
+    container_name: api
+    networks: [energy_net]
+    depends_on:
+      gold-job:
+        condition: service_started
+    volumes:
+      - ../data:/data
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_ROOT: /data
+      ENTSOE_SECURITY_TOKEN: "${ENTSOE_SECURITY_TOKEN}"
+      CORS_ORIGINS: "*"
+      WS_POLL_SECONDS: "5"
+    restart: unless-stopped
+
+  # ── React dashboard (nginx serves built bundle + proxies /api + /ws) ─────
+  web:
+    build:
+      context: ..
+      dockerfile: docker/web/Dockerfile
+    container_name: web
+    networks: [energy_net]
+    depends_on:
+      - api
+    ports:
+      - "5173:80"
+    restart: unless-stopped
+
+  # ── Streamlit Dashboard (legacy, local-only) ─────────────────────────────
+  # Marked with the `local` profile so it doesn't start in production
+  # deployments. Bring it up locally with `docker compose --profile local up`.
   dashboard:
+    profiles: ["local"]
     build:
       context: ..
       dockerfile: docker/dashboard/Dockerfile
@@ -151,6 +197,7 @@ services:
       - "8501:8501"
     environment:
       DATA_ROOT: /data
+      ENTSOE_SECURITY_TOKEN: "${ENTSOE_SECURITY_TOKEN}"
     restart: unless-stopped
 
   # ── Gold Streaming Job (local[2] mode) ────────────────────────────────────

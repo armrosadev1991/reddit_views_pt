@@ -1,0 +1,52 @@
+# Reverse proxy + automatic HTTPS for the Real-Time Energy Monitor.
+#
+# Public, no auth:   /, /api/*, /ws/*       (React + FastAPI + WebSocket)
+# Behind basic auth: /kafka-ui/*            (Kafka UI)
+# Not exposed here:  Spark UIs (4040–4042)  → use SSH tunnel
+#                    Streamlit (legacy)     → local-only, not deployed
+#
+# Environment variables consumed:
+#   PUBLIC_HOSTNAME       e.g. myenergymon.duckdns.org   (or `:80` for HTTP-only test)
+#   ADMIN_USERNAME        basic-auth user for admin paths
+#   ADMIN_PASSWORD_HASH   bcrypt hash from `caddy hash-password`
+#   ACME_EMAIL            email for Let's Encrypt registration (optional)
+
+{
+	email {$ACME_EMAIL:admin@example.com}
+}
+
+{$PUBLIC_HOSTNAME} {
+	encode gzip zstd
+
+	# ── FastAPI backend (public) ────────────────────────────────────────────
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	# ── WebSocket (public) ──────────────────────────────────────────────────
+	handle /ws/* {
+		reverse_proxy api:8000
+	}
+
+	# ── Kafka UI (admin, basic-auth) ────────────────────────────────────────
+	# Kafka UI honours SERVER_SERVLET_CONTEXT_PATH=/kafka-ui (set in compose).
+	handle_path /kafka-ui/* {
+		basic_auth {
+			{$ADMIN_USERNAME} {$ADMIN_PASSWORD_HASH}
+		}
+		reverse_proxy kafka-ui:8080
+	}
+	redir /kafka-ui /kafka-ui/
+
+	# ── React dashboard (public, catch-all) ─────────────────────────────────
+	# The web container's nginx already handles SPA fallback for client-side
+	# routes like /prices and /generation.
+	handle {
+		reverse_proxy web:80
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

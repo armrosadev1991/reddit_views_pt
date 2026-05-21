@@ -13,6 +13,7 @@ from pyspark.sql import DataFrame, SparkSession, functions as F
 
 from src.spark.schemas import PRICE_EVENT_SCHEMA
 from src.spark.session import create_spark_session
+from src.zones import ZONE_CODES
 
 
 def _event_id(zone_col: F.Column, period_start_col: F.Column) -> F.Column:
@@ -40,7 +41,7 @@ def _parse_bronze(df: DataFrame) -> DataFrame:
         parsed
         .filter(
             F.col("price_eur_mwh").isNotNull()
-            & F.col("zone_code").isin("PT", "ES")
+            & F.col("zone_code").isin(*ZONE_CODES)
             & F.col("period_start").isNotNull()
         )
         .withColumn("event_id", _event_id(F.col("zone_code"), F.col("period_start")))

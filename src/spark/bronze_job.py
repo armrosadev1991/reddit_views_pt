@@ -25,7 +25,7 @@ def run(spark=None) -> None:
     raw_stream = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", bootstrap_servers)
-        .option("subscribe", "energy.prices.PT,energy.prices.ES")
+        .option("subscribePattern", "energy\\.prices\\..*")
         .option("startingOffsets", "earliest")
         .option("failOnDataLoss", "false")
         .load()
